@@ -1,0 +1,463 @@
+# Chat
+
+Chat is the multi-party communication substrate riding on top of the
+[messaging](./messaging.md) pipeline. Where `dm` is a directed message
+to one (or a small cohort of) addressees, a chat **channel** is a
+named, lived-in conversation surface — persistent or ephemeral, open
+or membered, player-created or engine-seeded. The wire still flows
+through `MessageApi.scene` / `onMessage`; chat adds the
+channel model, the audience-resolution layer, and the runtime history
+ring that sit between "actor speaks into a channel" and the per-
+recipient frames produced by the messaging substrate.
+
+Diegetically every channel is a frequency on the baseline AetherImplant
+(see [augmentation.md](./augmentation.md)). There is no IC/OOC overlay
+and no `isIC` property; Help is a *mentor frequency* and a player-made
+channel is a *private frequency*. (Global and Chat, the old common bands,
+were retired by the moderation go-live build — see § The standing channels.) The
+modality stamp on every chat frame is `'verbal-esp'`, so reception
+gates through the same `SensorMixin.filterMessage` modality check that
+governs `dm` — implant-less recipients miss chat without further
+wiring.
+
+Chat is distinct from `dm` (a single-cohort directed-speech verb that
+mints one off the cuff frame and does not lay down a channel) and from
+**MudlogApi** (`shell.diagnostic.*` — the game narrating to the player, not
+agents conversing with one another). Game-event feeds belong on
+`MudlogApi`; chat is for messages between actors.
+
+## Two channel kinds (the floor build, 2026-12)
+
+⭐ **A persistent channel is a SUBJECT with its chat lit.** There is no
+channel record: a subject is a `subject` document at a path
+([forums.md § The Subject layer](./forums.md)), and its `open-chat`
+surface is its chat. So a channel is named by the subject's path, or by its
+last word when that is unambiguous among the subjects you may read; it is
+kept by whoever holds the path; and **its audience is the path's readers**,
+asked per person (`AccessApi.mayReadAs`) — a public subject's chat reaches
+everyone tuned in, a private one only its readers.
+
+- **a subject's chat** — made with `subject make` and lit with `chat on`
+  (the pen at the path). Help is the Saxonberg Post's subject at
+  `/world/saxonberg/post/channels/help`; a party's chat is `/home/<leader>/party` (read by the
+  party, closed when it disbands); a committee's is
+  `/compact/committees/<name>` (read by the committee's group).
+  The Capital House's room `/compact/legislature/capital` lights a chat
+  beside its forum, public, its pen the elected Speaker's
+  ([floor.md](./floor.md) § The room and the pen).
+- **ad-hoc** — minted on the fly when a `dm` is sent to more than one
+  target. Runtime-only: lives in the `ChannelCatalogue`'s in-memory
+  registry under a short generated handle and dies on promotion or server
+  restart. Its members are the cohort.
+
+The two share the same `speech.channel` topic, the same `meta.channelId`
+wire stamp (a subject's PATH, or the ad-hoc handle), the same `channel:<id>`
+tag, the same history ring, and the same audience-fanout chokepoint.
+
+`chat make`, `chat disband` and `chat rename` are retired: make the subject
+then `chat on`; `subject close` closes it (read-only, with a pointer — a
+post to it is refused); a subject's name is its path.
+
+### ⭐⭐ `anonymity` — whether somebody may speak without being named
+
+| channel | post | shows |
+|---|---|---|
+| `forbidden` | plain | the **name**, for everyone, hood or no hood |
+| `forbidden` | `--anon` | the **name** too — declined, and the poster is told |
+| `permitted` | plain | the ordinary concise identity (today's behaviour) |
+| `permitted` | `--anon` | a short **handle** — *"a weaver"* |
+
+`chat anonymity <subject> permit|forbid`, its holder's (the pen at the
+subject's path). Stored on the subject as `surfaces['open-chat'].anonymity`;
+the default is `permitted`, what every channel did before the field existed.
+
+⚠⚠ **This is not a disguise, and the distinction is the point.** A
+disguise is a *visual fact* defeated by perception; anonymity is a
+*declared stance about a message*. A channel is not **looking** at you —
+it is reading what you typed. So a hooded man on a named channel **is
+himself**. The two were one mechanism, which is why *"is a hooded man
+anonymous on a channel?"* had no answer rather than a wrong one.
+
+⚠ **The description is the wrong thing to put in a chat line**, which is
+why an anonymous post uses the *handle* and not the `shortDescription`:
+nine shipped rows are written as portraits, and *"a weaver with a shuttle
+in one hand and a tally in the other says…"* is unreadable.
+
+⚠ An anonymous post **omits** `payload.speaker` rather than blanking it —
+a `StuffRef` carries a `stuffId`, and a client holding one can ask the
+world about it. And `anonymity` is in `RESERVED_NAMES`: the bare post is
+a fallthrough, so an unreserved subcommand silently steals a channel name
+somebody could already hold.
+
+Full argument: [presentation.md](./presentation.md).
+
+
+## Membership ≠ subscription
+
+*Membership* is eligibility — may I read the subject at all (its readers)?
+*Subscription* is reception tuning — am I listening, and am I muted?
+
+| Concern | Where it lives | Who reads it |
+|---|---|---|
+| Membership | the subject path's readers (`title readers`); `AdHocChannel.members` (ad-hoc) | `audienceFor` / `visibleChannels` / posting, via `SubjectApi` |
+| Subscription | `SubjectSubscriberMixin` on the Avatar, per subject PATH | `audienceFor`, `chat join` / `leave` / `mute` / `unmute` |
+
+The chat-facing `{ tunedIn, muted }` maps onto the subject's `{ followed,
+mutedSurfaces }` (`muted` ⇔ `'open-chat'` in `mutedSurfaces`); a subject
+you may read is followed by default, so a party member hears the party's
+chat without `chat join`.
+
+## `ChannelCatalogue` — the chat runtime chokepoint
+
+A singleton at `/platform/idea/catalogue/ChannelCatalogue` holding only
+runtime state: `byHandle` (the ad-hoc registry) and `history` (per-channel
+FIFO rings, `chat.historyCap`, keyed by a subject's path or an ad-hoc
+handle; lost on restart). It resolves a channel through `SubjectApi`
+(`resolveFor`), lists the subjects you may read with a chat lit
+(`visibleChannels`), computes `audienceFor` (online avatars who may read the
+subject, tuned in and not muted), posts (`postToChannel`), lights a chat
+(`attachChat`), sets anonymity (`setAnonymity`), reads history for a reader
+(`historyFor`) and promotes a group DM (`promoteAdHoc`). `ChatApi` is its
+thin gated facade (`ChatLogic` the HMR-able logic singleton).
+
+## Posting — `postToChannel`
+
+`ChannelCatalogue.postToChannel(speaker, channel, body)` is the single
+audience-fanout chokepoint for persistent channels. The shape:
+
+0. Ask the subject first: the speaker must be one of its readers, and a
+   closed subject refuses (`subject-is-closed`, with its pointer) — then
+   the moderation question at the channel's node (`channel:<path>`).
+1. Resolve audience via `audienceFor(channel)` — every online avatar the
+   subject's path admits (a public path admits all; a private one is asked
+   per person, `AccessApi.mayReadAs`), kept when `(tunedIn && !muted)`.
+2. Compose the speaker's self frame through `MessageApi.scene` so it
+   picks up the standard `commandId` / `causingCommandId` attribution
+   and the per-channel `meta.channelId` stamp.
+3. Fan out to the audience. Scene's `toTarget` is single-recipient;
+   chat needs N, so the post path emits per-recipient frames directly
+   via `onMessage` with `audience:witness` tags and the
+   same channel meta. **The manual witness + history frames also stamp
+   `meta.commandId`** (read once from the ambient command context) — the
+   self frame got it free from Scene, but the hand-built frames omitted
+   it until the reactions build, which made chat posts un-correlatable
+   client-side. With it, a chat post is a reactable act (scope
+   `channel:<path>`); see
+   [reactions.md](./reactions.md).
+4. Append the rendered self-frame to the per-channel history ring.
+
+The reason for the split between Scene (self) and direct sends
+(audience) is that `Scene` is built around the actor/target/peers
+audience taxonomy; chat is a different topology (N named
+subscribers, none of whom are room-peers of the speaker). Going
+through `onMessage` directly keeps chat on the same
+lone delivery chokepoint without abusing Scene's audience shape.
+
+Ad-hoc posts are handled inline in `ChatPostController` —
+they iterate the `AdHocChannel.members` set and emit one
+`MessageApi.scene(speaker).toTarget(...)` per recipient (the cohort
+is small enough that the Scene API fits cleanly), then append to
+history. Same topic, same modality, same meta shape — the wire is
+indistinguishable from a persistent channel post except for the
+channelId being the short ad-hoc handle.
+
+Every chat frame carries:
+
+- `topic: 'speech.channel'`
+- `meta.modality: 'verbal-esp'`
+- `meta.channelId: string` (the subject's path for a subject's chat, the
+  handle for ad-hoc)
+- payload `{ channelId, channelName (the subject's title), speaker: StuffRef, text }`
+
+The cockpit groups and routes by `meta.channelId`. Topic strings
+stay channel-agnostic — the topic is the *kind* of event ("a chat
+post"); the channel identity is metadata.
+
+### ⭐ Which posts are private (broadcast-ready D8)
+
+A post on a subject whose readers are private (the private frequency) and
+on an ad-hoc group handle carries `privacy:private` beside its
+`channel:<path>` tag, on the live frames and in the history ring; a public
+subject's chat is a common band and stays in the clear. A terminal card filtered
+to a private channel or handle is flagged `private` on its
+`card-opened`/`card-touched`. Both are what a streamer's client redacts on
+air — the server says which; the client never guesses from a topic.
+
+## ⭐ Introductions — a post, a join, a login (species W6 + the 2026-12-16 ruling)
+
+A channel introduces people to each other by `social.autoIntroduceChannels`
+(on by default, `AcquaintanceMixin`'s): a reader who does not know you learns your
+name, sourced `learned: 'channel'` ([belief.md](./belief.md) § Recognition
+triggers). Three moments, ONE rule:
+
+- **A plain post** introduces its speaker to the audience that takes the
+  line (`--anon` never introduces).
+- **A join** (`chat join` — any `setSubscription` that tunes in)
+  introduces BOTH ways: the joiner to every audience member, by the
+  joiner's setting; each member to the joiner, by the member's own.
+- **Coming online** (`Avatar.announceSessionPresence`, a fresh login, not
+  a reconnect or a circle's return; fire-and-forget) is joining again every
+  channel you JOINED — a stored subscription that follows it and has not
+  muted it. ⚠ Not the channels followed only by default: the seeded
+  public ones (`help`, the floor) would make everybody online known to
+  everybody at every login, and a name is learned by an act.
+- **Leaving does nothing** — no name is unlearned, no line.
+
+The rule is `ChannelCatalogue.introduceTo(introducer, readers)`: the
+readers are the audience (`audienceFor` — may read, tuned in, not muted),
+less anyone who **ignores or blocks** the introducer; the introducer's
+setting, a name to give and the already-known check are
+`AcquaintanceMixin.introduceOnChannel`'s.
+
+⭐⭐ **A join and a login push a name; a post is read** — so they keep two
+rules a post does not need (the owner's 2026-12-17 rulings,
+`introduceJoiner`):
+
+- **No introduction crosses an ignore or a block in EITHER direction.** If
+  a member ignores or blocks the joiner, neither learns the other from the
+  join — the member's name is not pushed to the person they shut out. A
+  post is unchanged: its readers receive the line, and only a reader who
+  ignores or blocks the speaker learns nothing.
+- **On a channel that permits anonymity, a join or a login introduces only
+  people who have posted PLAINLY there** — they have shown their name on
+  it. A participant who has only ever posted `--anon`, or never posted, is
+  named to nobody by a join; their first plain post introduces them as
+  any post does, and from then on a join names them too. A forbidding
+  channel names every speaker anyway, so it introduces on a join as
+  before. The fact is the introducer's own (`AcquaintanceMixin` —
+  `notePostedPlainly` / `hasPostedPlainly`, persisted with the person and
+  written only by the channel's fan-out; `introduceOnChannel`'s
+  `onlyIfShownOn` asks it); ⚠ NOT a field of the subscription record,
+  because a STORED record is what makes a channel one you joined, and a
+  post is not a join. A joiner not in the audience (muted, or
+tuned out) exchanges nothing. No visible line and no event — it is memory,
+not news. Only a MISSING name is written (`recognizes` is an in-memory read
+of a hydrated store, so the check costs nothing; each write is one
+write-through record). A join costs one `audienceFor` (one readers question
+per online avatar on a private subject, none on a public one) plus 2N
+in-memory recognition reads; a login, one per joined channel. A channel
+learning never overwrites a `met` or `told` record. NPCs are not in a
+channel's audience, so they neither learn nor are learned here.
+
+## Verb shape and the fallthrough flag
+
+`chat` is one verb with two grammars. Management subcommands
+(`chat list`, `chat join Help`, etc.) use the standard subcommand
+shape; bare posts (`chat gossip hello`) use a flat `<channel>
+<message>` shape on the same verb. The two share a single YAML
+view by opting into the new **subcommand fallthrough** flag — a
+small command-framework extension shipped alongside chat:
+
+```yaml
+# content/platform/cmd/social/gathering/chat.yaml
+verbs: [chat]
+controller: /platform/idea/cmd/social/gathering/chat/ChatPostController   # the bare post
+validators:
+  - /lib/command/validators/requiresAnimate
+  - /lib/command/validators/requiresVerbalESP
+fallthrough: true
+subcommands:
+  list:   { description: "List channels visible to you", controller: …/ChatListController }
+  join:   { args: [{ name: name, type: string, required: true }] }
+  leave:  { args: [{ name: name, type: string, required: true }] }
+  mute:   { args: [{ name: name, type: string, required: true }] }
+  unmute: { args: [{ name: name, type: string, required: true }] }
+  who:    { args: [{ name: name, type: string, required: true }] }
+  on:     { args: [{ name: name, type: string, required: true }] }
+  history:{ args: [{ name: name, type: string, required: true }] }
+  anonymity: { args: [{ name: name }, { name: setting, type: enum }] }
+  promote:{ args: [{ name: handle }, { name: new_name }] }
+args:
+  - name: channel
+    type: string
+    required: true
+  - name: message
+    type: string
+    required: true
+    greedy: true
+```
+
+The matcher's behavior — described in
+[command-routing.md](./command-routing.md) under Phase 3a — is
+two-stage: try to bind the next token as a subcommand from the
+`subcommands` map (Phase 2); on `unknown-subcommand`, and only when
+the verb declares `fallthrough: true`, fall through to bind tokens
+against the top-level `args:` as a flat verb (Phase 3a). The flag
+is opt-in; most subcommanded verbs (`measure`, `prompt`,
+`settings`, `var`) want the `unknown-subcommand` error as their
+failure mode and stay on the original behavior.
+
+⭐ **One controller per subcommand** (controllers-are-io D9): every
+stanza names its own `Chat<Sub>Controller` over `ChatControllerBase`
+(`platform/idea/cmd/social/`; `join`/`leave` share the base's `tune`,
+`mute`/`unmute` its `mute`), and the verb-level controller is
+`ChatPostController` — the dispatcher clones it when no subcommand
+matched (`model.subcommand` absent), so the bare post is that
+controller's whole job (`channel` + `message` populated).
+
+A subject's last word may not be a subcommand word of `subject`, `forum`
+or `chat` (`SubjectCatalogue`'s `RESERVED_NAMES`, asked at `subject make`
+and at a fork): the bare post is a fallthrough, and a subject named
+`history` would be unreachable by its leaf.
+
+## Promote — a group DM becomes a subject
+
+`chat promote <handle> <name>` (D23): any member of the group DM makes
+`/home/<you>/<name>` (the plain `subject make` — its refusals are
+make's), lights its chat, and — in their own frame, as the holder — allows
+each of the conversation's members to read it (`title readers`' allow, by
+identity path). It is private, like your home; the conversation's members
+can read it. The ad-hoc ring moves to the new path, the handle is
+disbanded, and the catalogue posts the server's own line announcing the
+promotion.
+
+## The standing channel — Help
+
+Help is the **Saxonberg Post's** — the saxonberg pack's subject at
+`/world/saxonberg/post/channels/help` (`content/subjects/help.yaml`: `path`,
+`name`, `description`, `channel: true`), written by `PackLogic`'s subject
+strategy as a `subject` document. ⭐ It moved off the platform's path in the
+standing build (W4, D41; moderation-slate § 25a′ item 3): Help is a private
+paper's section, citizens helping each other as the front line, so
+viewpoint neutrality no longer binds it (the conduct floor still does). The
+Post holds title to `/world/saxonberg/post/channels`, so its moderators
+reach Help and nothing past it ([moderation.md](./moderation.md) § The
+seat); its readers are that path's — public. The word `help` still names it
+(its last segment).
+A vanished file closes its subject; nothing is deleted. Global and Chat
+were retired by the moderation go-live build.
+
+## Deferred — see the chat slate
+
+Chat ships its v1 core under this subsystem doc. The
+chat slate is **retained** for everything
+in the design space that v1 deliberately defers:
+
+- **Channel role overlay** (`post / invite / manage / moderate /
+  admin`) — v1 carries a coarse `owner / admin / member` role on
+  the backing Group, but no role-gated actions wire to it yet.
+- **The channel config block** (`editPolicy`, `retention`,
+  `postPermission`, default notification level) — sensible
+  hardcoded defaults in v1; per-channel tuning waits.
+- **Edit / delete with "(edited)" markers** — out.
+- **Mentions** (`@name`, `@here`, `@channel`) and the offline
+  mention inbox — out entirely; no `@` parsing this build.
+- **Pinned messages / announcement mode** — out.
+- **Notification fine-tuning** beyond mute / unmute — no
+  `all / ambient / mentions-only` axis yet.
+- **Group-projected channels** — guild chat and zone chat. Party chat
+  and the committee channel shipped as **bound channels** (§ Bound
+  channels); guilds and zones-as-social still have no source, and the
+  **cached derived set** is unbuilt. The moderation override (a person
+  muted or banned at a channel node) shipped with moderation go-live — see
+  [moderation.md](./moderation.md).
+- **Directory / search** beyond `chat list`.
+- **Cross-posting / channel bridging.**
+- **Anonymity / pseudonymity** — shipped (§ `anonymity`); the two seams
+  the presentation build left are in the slate.
+- **Player-channel succession** beyond "owner leaves → auto-disband
+  if no transfer." No mod-promotion, no abandonment GC timer.
+- **`chat add <handle> <target>`** for ad-hoc cohort growth —
+  promotion is the v1 path; the explicit-add vector is the
+  consent-bypass shape sidestepped for now.
+- **`chat name <name>`** to rename an ad-hoc channel without
+  promoting it — out, to dodge naming politics.
+
+All of these live in the slate's open design space and graduate
+into this doc as they ship.
+
+## History
+
+- **Subject retrofit (forums cycle-1, 2026-06).** Chat was retrofitted
+  onto the shared **`Subject`** layer the forums build introduced. The
+  `Channel` document shed its own `owner` / `groupRef` fields; identity
+  (the mutation gate) and audience (the membership binding) now live on
+  `Subject` (`Subject.owner` + `Subject.groupRef`), and a chat channel is
+  one *surface* on a Subject (`Channel.subject` → `Subject._id`).
+  `Channel` gained a `procedure` field (`'open'` cycle-1, `'ordered'`
+  deferred — renamed from `'free'` / `'rules-of-order'` in Wave 6, when
+  the forum organizer and the chat procedure were unified onto one
+  ordered/open axis). Subscription state moved from a per-channel
+  `PropertiedMixin` key (`chat.subscription.<channelId>`) to a
+  **per-subject** store on `SubjectSubscriberMixin` (`{ followed,
+  mutedSurfaces }`); `ChannelCatalogue.getSubscription` /
+  `setSubscription` map the chat-facing `{ tunedIn, muted }` shape onto
+  it and migrate any legacy key on first read. See
+  [forums.md](./forums.md).
+
+
+> ⭐ **`<spoiler>` is admitted here** (`tags: 'spoiler'`), and it is the
+> only literal markup a conversation carries. Chat is where a spoiler
+> gets blurted — a channel hears "the boss is a mimic" long before
+> anybody writes the article — and only the *appetite* half of the
+> reveal model applies: a chat line has no authored capability level,
+> so there is nothing to gate, only something for the client to fold.
+> Everything else escapes, because `<link>`/`<mention>` are affordances
+> that ISSUE COMMANDS and `<speech>`/`<name>` are identity claims the
+> composer emits on the server's authority. See
+> [wiki.md](./wiki.md) § the tag policy.
+
+---
+
+## Related
+
+- [messaging.md](./messaging.md) — the Scene composer, the lone
+  `onMessage` delivery chokepoint, modality stamping,
+  and `SensorMixin.filterMessage` (the reception gate that drops
+  chat frames for implant-less recipients).
+- [forums.md](./forums.md) — the `Subject` layer chat was retrofitted
+  onto: identity + audience (`Subject.owner` / `Subject.groupRef`) and
+  the per-subject `SubjectSubscriberMixin` subscription store a chat
+  channel is now one surface on.
+- [grouping.md](./grouping.md) — the `GroupApi` facade that chat
+  consumes for channel-membership reads via the Subject's `groupRef`.
+- [topics.md](./topics.md) — the `topic` documents, the source of truth
+  for player-facing topic descriptors; `speech.channel` is
+  authored as `content/topics/speech/speech.channel.yaml` in the platform pack.
+- [command-routing.md](./command-routing.md) — Phase 3a and the
+  `fallthrough: true` verb-level flag the chat verb relies on.
+- [command-spec.md](./command-spec.md) — the author guide for the
+  combined `subcommands:` + `args:` + `fallthrough: true` YAML
+  shape, with `chat.yaml` as the worked example.
+- [persistence.md](./persistence.md) — the `Document` track that
+  `Channel` rides on; the `channels` collection alongside `groups`.
+- [augmentation.md](./augmentation.md) — the baseline AetherImplant
+  that makes the `'verbal-esp'` modality universal for players, so
+  every chat channel is in-fiction "a frequency on your implant."
+
+## Audience resolution across the sandbox boundary
+
+`ChannelCatalogue.audienceFor` returns the **registry (field) avatar**,
+always — even for a subscriber currently inside a circle. Comms are
+seamless across the boundary, but the redirect belongs at the delivery
+seam (`Avatar.handleMessage` forwards a parked body's frames to
+whatever sockets its live vessel holds), not here: a recipient is also
+the *viewer* every per-recipient MML name is lensed for, so putting the
+vessel in the audience makes a field-context render read circle-
+resident perception state, and one person entering a circle killed the
+channel post for the whole channel.
+
+The fan-out excludes the speaker **by identity path**, not by object.
+Once the audience is field avatars and the speaker may be a vessel,
+`a === speaker` stops meaning "the same human being" — a player posting
+from inside their own circle received their own line twice, once as
+"You" and once as a stranger. Expect this wherever a comparison means
+*person* rather than *object*. See [sandbox.md](./sandbox.md).
+
+### Wave 6 (client rebuild) — 2026-08-15
+
+`Channel.procedure` renamed `'free'` → `'open'` and `'rules-of-order'`
+→ `'ordered'`, unifying with the forum's organizer onto one axis (see
+[forums.md § The four surfaces](./forums.md)). The chat SURFACE in the
+client became a terminal that scopes the forum command line via
+`cockpit cli --prefix`, rather than carrying an input of its own.
+
+### The floor build — channels are subjects (2026-12)
+
+The `Channel` record and its `channels` collection retired (dropped by a
+data reset at deploy): a persistent channel is a subject document at a path
+with its chat lit; its audience is the path's readers, not a group. `chat
+make`, `chat disband`, `chat rename` retired; `chat promote` makes a subject
+in the promoter's home readable by the conversation. A subject mints no
+group, so `group list` hides nothing. Chat lines carry the subject's path
+as `channelId` and `channel:<path>` as the tag; `channelName` is its title.
